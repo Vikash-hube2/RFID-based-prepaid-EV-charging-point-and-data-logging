@@ -1,0 +1,844 @@
+#include <SPI.h>
+#include <MFRC522.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <RTClib.h>
+#include <EEPROM.h>
+#include <math.h>
+#include <string.h>
+
+// RFID pins
+#define SS_PIN 10
+#define RST_PIN 9
+
+// Output pins
+#define RELAY_PIN 2
+#define GREEN_LED 3
+#define RED_LED 4
+#define BUZZER_PIN 5
+
+// Component objects
+MFRC522 rfid(SS_PIN, RST_PIN);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+RTC_DS1307 rtc;
+
+// User database structure
+struct User
+{
+  byte uid[10];
+  byte uidLength;
+  char name[12];
+  float balance;
+};
+
+// Registered user database
+User users[10] =
+{
+  {{0x01, 0x02, 0x03, 0x04}, 4, "User01", 500.0},
+  {{0x11, 0x22, 0x33, 0x44}, 4, "User02", 8.0},
+  {{0x55, 0x66, 0x77, 0x88}, 4, "User03", 200.0},
+  {{0xAA, 0xBB, 0xCC, 0xDD}, 4, "User04", 100.0},
+  {{0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66},
+   7, "User05", 400.0},
+  {{0xC0, 0xFF, 0xEE, 0x99}, 4, "User06", 250.0},
+  {{0xA1, 0xB2, 0xC3, 0xD4}, 4, "User07", 600.0},
+  {{0xB1, 0xC2, 0xD3, 0xE4}, 4, "User08", 350.0},
+  {{0xC1, 0xD2, 0xE3, 0xF4}, 4, "User09", 120.0},
+  {{0xD1, 0xE2, 0xF3, 0xA4}, 4, "User10", 400.0}
+};
+
+const byte TOTAL_USERS = 10;
+
+// Internal EEPROM balance storage
+const int EEPROM_BALANCE_START = 0;
+const int EEPROM_MAGIC_ADDRESS = 100;
+const byte EEPROM_MAGIC_VALUE = 0xA5;
+
+// Tariff
+const float TARIFF_PER_KWH = 8.0;
+
+// Simulated sensor readings
+float voltage = 0.0;
+float current = 0.0;
+float power = 0.0;
+
+// Charging session variables
+bool chargingActive = false;
+int activeUserIndex = -1;
+
+float energyKWh = 0.0;
+float chargingCost = 0.0;
+float sessionStartingBalance = 0.0;
+const float MINIMUM_BALANCE = 10.0;
+
+// Electrical protection limits
+const float MIN_VOLTAGE = 180.0;
+const float MAX_VOLTAGE = 250.0;
+const float MAX_CURRENT = 16.0;
+
+// Fault status
+bool electricalFaultActive = false;
+char electricalFaultMessage[17] = "";
+
+// RTC session timestamps
+DateTime sessionStartTime;
+DateTime sessionStopTime;
+
+// Timing variables
+unsigned long adcPreviousTime = 0;
+unsigned long energyPreviousTime = 0;
+unsigned long displayPreviousTime = 0;
+unsigned long serialPreviousTime = 0;
+unsigned long sessionStartMillis = 0;
+
+
+// ===================================
+// EEPROM FUNCTIONS
+// ===================================
+
+void saveUserBalances()
+{
+  int address = EEPROM_BALANCE_START;
+
+  for (byte i = 0; i < TOTAL_USERS; i++)
+  {
+    EEPROM.put(address, users[i].balance);
+    address += sizeof(float);
+  }
+
+  EEPROM.update(EEPROM_MAGIC_ADDRESS, EEPROM_MAGIC_VALUE);
+  Serial.println(F("EEPROM: BALANCES SAVED"));
+}
+
+
+void loadUserBalances()
+{
+  if (EEPROM.read(EEPROM_MAGIC_ADDRESS) != EEPROM_MAGIC_VALUE)
+  {
+    Serial.println(F("EEPROM FIRST-TIME INITIALIZATION"));
+    saveUserBalances();
+    return;
+  }
+
+  int address = EEPROM_BALANCE_START;
+
+  for (byte i = 0; i < TOTAL_USERS; i++)
+  {
+    float savedBalance;
+    EEPROM.get(address, savedBalance);
+
+    if (isfinite(savedBalance) &&
+        savedBalance >= 0.0 &&
+        savedBalance <= 100000.0)
+    {
+      users[i].balance = savedBalance;
+    }
+
+    address += sizeof(float);
+  }
+
+  Serial.println(F("EEPROM: BALANCES LOADED"));
+}
+
+
+void displayEEPROMBalances()
+{
+  Serial.println(F("===== EEPROM DATA ====="));
+
+  for (byte i = 0; i < TOTAL_USERS; i++)
+  {
+    float savedBalance;
+    int address = EEPROM_BALANCE_START + (i * sizeof(float));
+
+    EEPROM.get(address, savedBalance);
+
+    Serial.print(users[i].name);
+    Serial.print(F(" Balance: Rs "));
+    Serial.println(savedBalance, 2);
+  }
+
+  Serial.println(F("======================="));
+}
+
+
+// ===================================
+// USER AUTHORIZATION
+// ===================================
+
+int findUser(byte *scannedUID, byte scannedLength)
+{
+  for (byte userIndex = 0; userIndex < TOTAL_USERS; userIndex++)
+  {
+    if (users[userIndex].uidLength == 0)
+      continue;
+
+    if (users[userIndex].uidLength != scannedLength)
+      continue;
+
+    bool match = true;
+
+    for (byte i = 0; i < scannedLength; i++)
+    {
+      if (users[userIndex].uid[i] != scannedUID[i])
+      {
+        match = false;
+        break;
+      }
+    }
+
+    if (match)
+      return userIndex;
+  }
+
+  return -1;
+}
+
+
+// ===================================
+// OUTPUT CONTROL
+// ===================================
+
+void setChargingOutputs(bool active)
+{
+  if (active)
+  {
+    digitalWrite(RELAY_PIN, HIGH);
+    digitalWrite(GREEN_LED, HIGH);
+    digitalWrite(RED_LED, LOW);
+  }
+  else
+  {
+    digitalWrite(RELAY_PIN, LOW);
+    digitalWrite(GREEN_LED, LOW);
+    digitalWrite(RED_LED, LOW);
+  }
+}
+
+
+void unauthorizedAlert()
+{
+  digitalWrite(RED_LED, HIGH);
+  tone(BUZZER_PIN, 1200, 250);
+  delay(500);
+  digitalWrite(RED_LED, LOW);
+}
+
+
+// ===================================
+// SERIAL LIVE DISPLAY HELPERS
+// ===================================
+
+void printCardUID(byte userIndex)
+{
+  for (byte i = 0; i < users[userIndex].uidLength; i++)
+  {
+    if (users[userIndex].uid[i] < 0x10)
+      Serial.print('0');
+
+    Serial.print(users[userIndex].uid[i], HEX);
+
+    if (i < users[userIndex].uidLength - 1)
+      Serial.print(':');
+  }
+}
+
+
+void printDuration(unsigned long totalSeconds)
+{
+  unsigned long hours = totalSeconds / 3600UL;
+  unsigned long minutes = (totalSeconds % 3600UL) / 60UL;
+  unsigned long seconds = totalSeconds % 60UL;
+
+  if (hours < 10) Serial.print('0');
+  Serial.print(hours);
+  Serial.print(':');
+
+  if (minutes < 10) Serial.print('0');
+  Serial.print(minutes);
+  Serial.print(':');
+
+  if (seconds < 10) Serial.print('0');
+  Serial.print(seconds);
+}
+
+
+// Print complete live dashboard once per second
+void printLiveDashboard()
+{
+  DateTime now = rtc.now();
+
+  Serial.println();
+  Serial.println(F("================================================"));
+  Serial.println(F("          RFID PREPAID EV CHARGING"));
+  Serial.println(F("================================================"));
+
+  if (chargingActive && activeUserIndex >= 0)
+  {
+    unsigned long elapsedSeconds =
+      (millis() - sessionStartMillis) / 1000UL;
+
+    Serial.println(F("CHARGER STATUS       : CHARGING"));
+
+    Serial.print(F("USER NAME            : "));
+    Serial.println(users[activeUserIndex].name);
+
+    Serial.print(F("CARD UID             : "));
+    printCardUID(activeUserIndex);
+    Serial.println();
+
+    Serial.print(F("AVAILABLE BALANCE    : Rs "));
+    Serial.println(users[activeUserIndex].balance, 2);
+
+    Serial.println(F("---------------- ELECTRICAL DATA ----------------"));
+
+    Serial.print(F("LIVE VOLTAGE         : "));
+    Serial.print(voltage, 2);
+    Serial.println(F(" V"));
+
+    Serial.print(F("LIVE CURRENT         : "));
+    Serial.print(current, 2);
+    Serial.println(F(" A"));
+
+    Serial.print(F("LIVE POWER           : "));
+    Serial.print(power, 2);
+    Serial.println(F(" W"));
+
+    Serial.print(F("SESSION ENERGY       : "));
+    Serial.print(energyKWh, 6);
+    Serial.println(F(" kWh"));
+
+    Serial.println(F("---------------- BILLING DATA -------------------"));
+
+    Serial.print(F("TARIFF               : Rs "));
+    Serial.print(TARIFF_PER_KWH, 2);
+    Serial.println(F(" / kWh"));
+
+    Serial.print(F("AMOUNT DEBITED       : Rs "));
+    Serial.println(chargingCost, 2);
+
+    Serial.print(F("REMAINING BALANCE    : Rs "));
+    Serial.println(users[activeUserIndex].balance, 2);
+
+    Serial.println(F("---------------- SESSION TIME -------------------"));
+
+    Serial.print(F("ELAPSED TIME         : "));
+    printDuration(elapsedSeconds);
+    Serial.println();
+
+    Serial.print(F("EST. REMAINING TIME  : "));
+
+    if (power > 0.1 && TARIFF_PER_KWH > 0.0)
+    {
+      float powerKW = power / 1000.0;
+      float remainingHours =
+        users[activeUserIndex].balance /
+        (powerKW * TARIFF_PER_KWH);
+
+      float remainingSecondsFloat = remainingHours * 3600.0;
+
+      if (isfinite(remainingSecondsFloat) &&
+          remainingSecondsFloat >= 0.0 &&
+          remainingSecondsFloat < 4294960000.0)
+      {
+        printDuration((unsigned long)remainingSecondsFloat);
+      }
+      else
+      {
+        Serial.print(F("NOT AVAILABLE"));
+      }
+    }
+    else
+    {
+      Serial.print(F("WAITING FOR LOAD"));
+    }
+
+    Serial.println();
+    Serial.println(F("---------------- RTC DATE & TIME ----------------"));
+
+    Serial.print(F("DATE                 : "));
+    if (now.day() < 10) Serial.print('0');
+    Serial.print(now.day());
+    Serial.print('/');
+    if (now.month() < 10) Serial.print('0');
+    Serial.print(now.month());
+    Serial.print('/');
+    Serial.println(now.year());
+
+    Serial.print(F("TIME                 : "));
+    if (now.hour() < 10) Serial.print('0');
+    Serial.print(now.hour());
+    Serial.print(':');
+    if (now.minute() < 10) Serial.print('0');
+    Serial.print(now.minute());
+    Serial.print(':');
+    if (now.second() < 10) Serial.print('0');
+    Serial.println(now.second());
+  }
+  else
+  {
+    Serial.println(F("CHARGER STATUS       : IDLE"));
+    Serial.print(F("LIVE VOLTAGE         : "));
+    Serial.print(voltage, 2);
+    Serial.println(F(" V"));
+
+    Serial.print(F("LIVE CURRENT         : "));
+    Serial.print(current, 2);
+    Serial.println(F(" A"));
+
+    Serial.print(F("LIVE POWER           : "));
+    Serial.print(power, 2);
+    Serial.println(F(" W"));
+
+    Serial.print(F("DATE/TIME            : "));
+    Serial.print(now.day());
+    Serial.print('/');
+    Serial.print(now.month());
+    Serial.print('/');
+    Serial.print(now.year());
+    Serial.print(' ');
+    Serial.print(now.hour());
+    Serial.print(':');
+    Serial.print(now.minute());
+    Serial.print(':');
+    Serial.println(now.second());
+  }
+
+  Serial.println(F("================================================"));
+}
+
+
+// ===================================
+// CHARGING FUNCTIONS
+// ===================================
+
+void startCharging(int userIndex)
+{
+  if (users[userIndex].balance < MINIMUM_BALANCE)
+  {
+    Serial.println(F("INSUFFICIENT BALANCE"));
+    Serial.println(F("Minimum balance required: Rs 10"));
+
+    lcd.clear();
+    lcd.print(F("LOW BALANCE"));
+    lcd.setCursor(0, 1);
+    lcd.print(F("MIN: Rs 10"));
+
+    digitalWrite(RED_LED, HIGH);
+    tone(BUZZER_PIN, 700, 500);
+    delay(500);
+    digitalWrite(RED_LED, LOW);
+    return;
+  }
+
+  activeUserIndex = userIndex;
+  chargingActive = true;
+  electricalFaultActive = false;
+  electricalFaultMessage[0] = '\0';
+
+  setChargingOutputs(true);
+
+  energyKWh = 0.0;
+  chargingCost = 0.0;
+
+  sessionStartingBalance = users[userIndex].balance;
+
+  energyPreviousTime = millis();
+  sessionStartMillis = millis();
+  sessionStartTime = rtc.now();
+
+  Serial.println();
+  Serial.println(F("CHARGING SESSION STARTED"));
+  Serial.print(F("START DATE/TIME: "));
+  Serial.print(sessionStartTime.day());
+  Serial.print('/');
+  Serial.print(sessionStartTime.month());
+  Serial.print('/');
+  Serial.print(sessionStartTime.year());
+  Serial.print(' ');
+  Serial.print(sessionStartTime.hour());
+  Serial.print(':');
+  Serial.print(sessionStartTime.minute());
+  Serial.print(':');
+  Serial.println(sessionStartTime.second());
+
+  Serial.print(F("USER: "));
+  Serial.println(users[userIndex].name);
+
+  Serial.print(F("STARTING BALANCE: Rs "));
+  Serial.println(sessionStartingBalance, 2);
+
+  lcd.clear();
+  lcd.print(F("CHARGING STARTED"));
+  lcd.setCursor(0, 1);
+  lcd.print(users[userIndex].name);
+}
+
+
+void stopCharging()
+{
+  if (!chargingActive)
+    return;
+
+  chargingActive = false;
+  sessionStopTime = rtc.now();
+
+  setChargingOutputs(false);
+
+  Serial.println();
+  Serial.println(F("================ SESSION STOPPED ================"));
+
+  Serial.print(F("STOP DATE/TIME: "));
+  Serial.print(sessionStopTime.day());
+  Serial.print('/');
+  Serial.print(sessionStopTime.month());
+  Serial.print('/');
+  Serial.print(sessionStopTime.year());
+  Serial.print(' ');
+  Serial.print(sessionStopTime.hour());
+  Serial.print(':');
+  Serial.print(sessionStopTime.minute());
+  Serial.print(':');
+  Serial.println(sessionStopTime.second());
+
+  if (activeUserIndex >= 0)
+  {
+    Serial.print(F("USER: "));
+    Serial.println(users[activeUserIndex].name);
+
+    Serial.print(F("ENERGY DELIVERED: "));
+    Serial.print(energyKWh, 6);
+    Serial.println(F(" kWh"));
+
+    Serial.print(F("AMOUNT DEBITED: Rs "));
+    Serial.println(chargingCost, 2);
+
+    Serial.print(F("REMAINING BALANCE: Rs "));
+    Serial.println(users[activeUserIndex].balance, 2);
+  }
+
+  saveUserBalances();
+
+  lcd.clear();
+  lcd.print(F("CHARGING STOPPED"));
+
+  lcd.setCursor(0, 1);
+  if (activeUserIndex >= 0)
+  {
+    lcd.print(F("BAL: Rs "));
+    lcd.print(users[activeUserIndex].balance, 2);
+  }
+
+  activeUserIndex = -1;
+}
+
+
+void checkElectricalFault()
+{
+  if (!chargingActive)
+    return;
+
+  const char *fault = "";
+
+  if (voltage < MIN_VOLTAGE)
+    fault = "LOW VOLTAGE";
+  else if (voltage > MAX_VOLTAGE)
+    fault = "HIGH VOLTAGE";
+  else if (current > MAX_CURRENT)
+    fault = "OVER CURRENT";
+
+  if (fault[0] != '\0')
+  {
+    electricalFaultActive = true;
+
+    strncpy(electricalFaultMessage, fault, 16);
+    electricalFaultMessage[16] = '\0';
+
+    Serial.println();
+    Serial.print(F("ELECTRICAL FAULT: "));
+    Serial.println(fault);
+
+    stopCharging();
+
+    digitalWrite(RED_LED, HIGH);
+    tone(BUZZER_PIN, 1500, 700);
+
+    lcd.clear();
+    lcd.print(F("CHARGING FAULT"));
+    lcd.setCursor(0, 1);
+    lcd.print(electricalFaultMessage);
+  }
+}
+
+
+// ===================================
+// RFID HANDLING
+// ===================================
+
+void handleRFID()
+{
+  if (!rfid.PICC_IsNewCardPresent())
+    return;
+
+  if (!rfid.PICC_ReadCardSerial())
+    return;
+
+  Serial.println();
+  Serial.println(F("---------------- RFID CARD ----------------"));
+
+  Serial.print(F("DETECTED UID: "));
+  for (byte i = 0; i < rfid.uid.size; i++)
+  {
+    if (rfid.uid.uidByte[i] < 0x10)
+      Serial.print('0');
+
+    Serial.print(rfid.uid.uidByte[i], HEX);
+    if (i < rfid.uid.size - 1)
+      Serial.print(':');
+  }
+  Serial.println();
+
+  int userIndex = findUser(rfid.uid.uidByte, rfid.uid.size);
+
+  if (userIndex < 0)
+  {
+    unauthorizedAlert();
+
+    Serial.println(F("ACCESS DENIED - UNREGISTERED CARD"));
+
+    lcd.clear();
+    lcd.print(F("UNAUTHORIZED"));
+    lcd.setCursor(0, 1);
+    lcd.print(F("ACCESS DENIED"));
+  }
+  else
+  {
+    Serial.println(F("ACCESS GRANTED"));
+
+    Serial.print(F("USER: "));
+    Serial.println(users[userIndex].name);
+
+    if (!chargingActive)
+    {
+      startCharging(userIndex);
+    }
+    else if (userIndex == activeUserIndex)
+    {
+      stopCharging();
+    }
+    else
+    {
+      Serial.println(F("SESSION BUSY - ANOTHER USER IS CHARGING"));
+
+      lcd.clear();
+      lcd.print(F("SESSION BUSY"));
+      lcd.setCursor(0, 1);
+      lcd.print(F("TRY LATER"));
+    }
+  }
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  Serial.println(F("------------------------------------------"));
+}
+
+
+void displayRemainingTime()
+{
+  if (!chargingActive || activeUserIndex < 0)
+    return;
+
+  lcd.setCursor(0, 0);
+  lcd.print(F("BAL: Rs "));
+  lcd.print(users[activeUserIndex].balance, 2);
+  lcd.print(F("   "));
+
+  lcd.setCursor(0, 1);
+
+  if (power <= 0.1)
+  {
+    lcd.print(F("LEFT: WAITING   "));
+    return;
+  }
+
+  float powerKW = power / 1000.0;
+  float remainingHours =
+    users[activeUserIndex].balance /
+    (powerKW * TARIFF_PER_KWH);
+
+  unsigned long remainingMinutes =
+    (unsigned long)(remainingHours * 60.0);
+
+  unsigned long hours = remainingMinutes / 60UL;
+  unsigned long minutes = remainingMinutes % 60UL;
+
+  char timeBuffer[17];
+
+  snprintf(timeBuffer, sizeof(timeBuffer),
+           "LEFT: %02luh %02lum",
+           hours, minutes);
+
+  lcd.print(timeBuffer);
+  lcd.print(F("  "));
+}
+
+
+// ===================================
+// SETUP
+// ===================================
+
+void setup()
+{
+  Serial.begin(9600);
+
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(RED_LED, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  digitalWrite(RELAY_PIN, LOW);
+  digitalWrite(GREEN_LED, LOW);
+  digitalWrite(RED_LED, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  loadUserBalances();
+  displayEEPROMBalances();
+
+  SPI.begin();
+  Wire.begin();
+
+  lcd.init();
+  lcd.backlight();
+
+  rfid.PCD_Init();
+
+  if (!rtc.begin())
+  {
+    Serial.println(F("RTC initialization failed!"));
+    lcd.clear();
+    lcd.print(F("RTC ERROR"));
+    while (1);
+  }
+
+  Serial.println();
+  Serial.println(F("================================"));
+  Serial.println(F("RFID PREPAID EV CHARGING SYSTEM"));
+  Serial.println(F("SYSTEM INITIALIZED"));
+  Serial.println(F("SCAN AN AUTHORISED RFID CARD"));
+  Serial.println(F("================================"));
+
+  lcd.clear();
+  lcd.print(F("EV CHARGING"));
+  lcd.setCursor(0, 1);
+  lcd.print(F("SYSTEM READY"));
+
+  delay(1500);
+  lcd.clear();
+}
+
+
+// ===================================
+// MAIN LOOP
+// ===================================
+
+void loop()
+{
+  unsigned long currentTime = millis();
+
+  // Read voltage and current every 500 ms
+  if (currentTime - adcPreviousTime >= 500UL)
+  {
+    adcPreviousTime = currentTime;
+
+    int voltageADC = analogRead(A0);
+    int currentADC = analogRead(A1);
+
+    // Simulation scaling: 0-250 V and 0-32 A
+    voltage = (voltageADC * 250.0) / 1023.0;
+    current = (currentADC * 32.0) / 1023.0;
+
+    power = voltage * current;
+
+    checkElectricalFault();
+
+    // Accumulate energy only while charging
+    if (chargingActive)
+    {
+      unsigned long elapsedMillis =
+        currentTime - energyPreviousTime;
+
+      float elapsedSeconds = elapsedMillis / 1000.0;
+
+      energyKWh +=
+        (power * elapsedSeconds) / 3600000.0;
+
+      chargingCost = energyKWh * TARIFF_PER_KWH;
+
+      users[activeUserIndex].balance =
+        sessionStartingBalance - chargingCost;
+
+      if (users[activeUserIndex].balance <= 0.0)
+      {
+        users[activeUserIndex].balance = 0.0;
+        chargingCost = sessionStartingBalance;
+
+        Serial.println(F("PREPAID BALANCE EXHAUSTED"));
+        Serial.println(F("LOW BALANCE - PLEASE RECHARGE"));
+
+        stopCharging();
+      }
+
+      energyPreviousTime = currentTime;
+    }
+    else
+    {
+      energyPreviousTime = currentTime;
+    }
+  }
+
+  // Complete serial dashboard refresh every second
+  if (currentTime - serialPreviousTime >= 1000UL)
+  {
+    serialPreviousTime = currentTime;
+    printLiveDashboard();
+  }
+
+  // Update LCD every second
+  if (currentTime - displayPreviousTime >= 1000UL)
+  {
+    displayPreviousTime = currentTime;
+
+    if (chargingActive)
+    {
+      displayRemainingTime();
+    }
+    else if (electricalFaultActive)
+    {
+      lcd.setCursor(0, 0);
+      lcd.print(F("CHARGING FAULT  "));
+
+      lcd.setCursor(0, 1);
+      lcd.print(electricalFaultMessage);
+      lcd.print(F("   "));
+    }
+    else
+    {
+      DateTime now = rtc.now();
+
+      lcd.setCursor(0, 0);
+      lcd.print(F("EV CHARGING    "));
+
+      char timeBuffer[17];
+
+      snprintf(timeBuffer, sizeof(timeBuffer),
+               "TIME %02d:%02d:%02d",
+               now.hour(), now.minute(), now.second());
+
+      lcd.setCursor(0, 1);
+      lcd.print(timeBuffer);
+    }
+  }
+
+  // RFID card handling
+  handleRFID();
+}
